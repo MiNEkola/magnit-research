@@ -6,6 +6,7 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
@@ -435,10 +436,15 @@ def scan(db):
 
 
 def main():
-    if not os.environ.get("TELEGRAM_TOKEN"):
-        raise SystemExit("Задай TELEGRAM_TOKEN в переменных окружения.")
+    token = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("BOT_TOKEN")
+    if not token:
+        raise SystemExit("Задай TELEGRAM_TOKEN или BOT_TOKEN в переменных окружения.")
+    os.environ["TELEGRAM_TOKEN"] = token
+    data_dir = Path(os.environ.get("DATA_DIR") or ".")
+    database_path = Path(os.environ.get("DATABASE_PATH") or data_dir / "deals.sqlite3")
+    database_path.parent.mkdir(parents=True, exist_ok=True)
     allowed = {int(value) for value in os.environ.get("TELEGRAM_ALLOWED_IDS", "").split()}
-    with open_db(os.environ.get("DATABASE_PATH", "deals.sqlite3")) as db:
+    with open_db(database_path) as db:
         next_scan = 0
         offset = 0
         while True:
