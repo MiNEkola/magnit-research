@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Скидки рядом</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous">
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell">
+      <h1>Скидки рядом</h1>
+      <nav aria-label="Разделы">
+        <button type="button" class="tab" data-tab="search" aria-current="page">Поиск</button>
+        <button type="button" class="tab" data-tab="map">Карта</button>
+        <button type="button" class="tab" data-tab="settings">Настройки</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell">
+    <p id="startup" class="notice" role="status">Открываем приложение…</p>
+    <div id="workspace" hidden>
+      <section id="search-view" aria-labelledby="search-title">
+        <h2 id="search-title">Где купить?</h2>
+        <form id="search-form" class="panel stack">
+          <div class="field">
+            <label for="query">Товар или бренд</label>
+            <input id="query" type="search" placeholder="Например, сыр Ламбер" required minlength="2" maxlength="100">
+          </div>
+          <fieldset>
+            <legend>Сети</legend>
+            <div class="chips" id="chains"></div>
+          </fieldset>
+          <div class="area">
+            <div>
+              <strong>Область поиска</strong>
+              <p id="area-label" class="muted">Выберите точку</p>
+            </div>
+            <div class="row wrap">
+              <button type="button" class="secondary" id="location">Моё местоположение</button>
+              <button type="button" class="secondary" id="pick-point">Выбрать на карте</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="radius">Радиус, км</label>
+            <div class="row wrap radius-row">
+              <button type="button" class="secondary preset" data-radius="1">1 км</button>
+              <button type="button" class="secondary preset" data-radius="3">3 км</button>
+              <button type="button" class="secondary preset" data-radius="5">5 км</button>
+              <button type="button" class="secondary preset" data-radius="10">10 км</button>
+              <input id="radius" type="number" min="0.1" max="30" step="any" required inputmode="decimal" value="5">
+            </div>
+          </div>
+          <button type="submit" class="primary" id="search-submit">Найти товары</button>
+        </form>
+        <p id="search-status" class="notice" role="status">Укажите товар и область поиска.</p>
+        <ul id="source-status" class="source-status" aria-label="Доступность каталогов"></ul>
+        <div id="result-tools" class="between" hidden>
+          <h3 id="results-title">Найдено</h3>
+          <label class="sr-only" for="sort">Сортировка</label>
+          <select id="sort">
+            <option value="distance">По расстоянию</option>
+            <option value="price">По цене</option>
+          </select>
+        </div>
+        <ul id="results" class="cards"></ul>
+      </section>
+      <section id="map-view" aria-labelledby="map-title" hidden>
+        <h2 id="map-title">Магазины на карте</h2>
+        <form id="address-form" class="row">
+          <label class="sr-only" for="address">Адрес магазина</label>
+          <input id="address" type="search" placeholder="Город, улица, дом" minlength="3" maxlength="120" required>
+          <button type="submit" class="secondary">Найти</button>
+        </form>
+        <div id="map" aria-label="Карта магазинов"></div>
+        <div class="row wrap">
+          <button type="button" class="secondary" id="use-map-center">Выбрать точку в центре карты</button>
+          <button type="button" class="primary" id="nearby">Найти магазины поблизости</button>
+          <button type="button" class="primary" id="apply-point" hidden>Подтвердить точку</button>
+        </div>
+        <p id="map-status" class="notice" role="status"></p>
+        <div id="store-card" aria-live="polite"></div>
+        <ul id="map-list" class="cards"></ul>
+      </section>
+      <section id="settings-view" aria-labelledby="settings-title" hidden>
+        <h2 id="settings-title">Уведомления о скидках</h2>
+        <form id="settings-form" class="panel stack">
+          <div class="field">
+            <label for="threshold">Минимальная скидка, %</label>
+            <input id="threshold" type="number" min="1" max="100" step="1" required inputmode="numeric">
+          </div>
+          <fieldset>
+            <legend>Категории товаров</legend>
+            <div class="chips" id="categories"></div>
+          </fieldset>
+          <fieldset>
+            <legend>Типы акций</legend>
+            <div class="chips" id="kinds"></div>
+            <p class="muted fine">Для персональных предложений нужен доступ от сети и ваше согласие.</p>
+          </fieldset>
+          <button type="submit" class="primary">Сохранить настройки</button>
+        </form>
+        <p id="settings-status" class="notice" role="status"></p>
+        <h3>Мои магазины</h3>
+        <ul id="subscriptions" class="cards"></ul>
+        <form id="code-form" class="panel stack">
+          <div class="field">
+            <label for="code-chain">Найти магазин по коду</label>
+            <div class="row">
+              <select id="code-chain" aria-label="Сеть магазина"></select>
+              <input id="code" maxlength="50" pattern="[A-Za-z0-9\-]+" placeholder="Код магазина" aria-label="Код магазина" required>
+            </div>
+          </div>
+          <button type="submit" class="secondary">Открыть на карте</button>
+        </form>
+        <p id="code-status" class="notice" role="status"></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -7,6 +7,8 @@ RUN useradd --uid 10001 --create-home bot \
     && install -d -o bot -g bot /app/data
 WORKDIR /opt/store-deals
 COPY --chown=bot:bot app/ ./app/
+COPY --chown=bot:bot bot.py ./
 
 USER bot
-CMD ["python", "-m", "app.main"]
+EXPOSE 8080
+CMD ["python", "bot.py"]

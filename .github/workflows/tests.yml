@@ -1,0 +1,43 @@
+name: Release checks
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: python3 -m unittest discover -s tests -v
+      - run: node --check app/static/app.js
+      - run: docker build --pull --tag store-deals:test .
+      - name: Check HTTP and SQLite persistence in Docker
+        run: |
+          set -eu
+          docker volume create deals-test
+          docker run --rm --user 0 --mount source=deals-test,target=/app/data \
+            --entrypoint chown store-deals:test 10001:10001 /app/data
+          trap 'docker rm -f deals-test >/dev/null 2>&1 || true; docker volume rm deals-test >/dev/null' EXIT
+          start() {
+            docker run --detach --name deals-test --network none \
+              --mount source=deals-test,target=/app/data -e BOT_TOKEN=test-token -e PORT=8091 store-deals:test
+            for i in $(seq 1 20); do
+              if docker exec deals-test python -c "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8091/healthz'))['ok']"; then
+                return
+              fi
+              sleep 1
+            done
+            docker logs deals-test
+            return 1
+          }
+          start
+          docker exec deals-test python -c "from app.main import open_db,save_preferences; save_preferences(open_db('/app/data/deals.sqlite3'), 123, {'threshold': 55})"
+          docker rm -f deals-test
+          docker build --tag store-deals:test .
+          start
+          docker exec deals-test python -c "from app.main import open_db,preferences; assert preferences(open_db('/app/data/deals.sqlite3'), 123)['threshold'] == 55"
+          docker exec deals-test python -c "import urllib.request; assert b'<title>' in urllib.request.urlopen('http://127.0.0.1:8091/').read()"
