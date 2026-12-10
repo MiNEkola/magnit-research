@@ -1,10 +1,12 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim
 
-WORKDIR /app
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV DATA_DIR=/app/data
 
-RUN mkdir -p /app/data
-COPY bot.py sources.py ./
+RUN useradd --uid 10001 --create-home bot \
+    && install -d -o bot -g bot /app/data
+WORKDIR /opt/store-deals
+COPY --chown=bot:bot app/ ./app/
 
-CMD ["python", "bot.py"]
+USER bot
+CMD ["python", "-m", "app.main"]
