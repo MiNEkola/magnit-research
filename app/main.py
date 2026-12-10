@@ -1,35 +1,36 @@
+import hashlib
 import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from pathlib import Path
+from threading import Event, Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
-from .sources import CatalogError, get_catalog
+from .sources import CatalogError, KINDS, NETWORKS as CHAINS, get_catalog, store_code
 
 INTERVAL = 7200
 REMINDER = timedelta(hours=24)
-KINDS = {
-    "regular": "обычная", "card": "по карте", "coupon": "по купону",
-    "bundle": "за несколько товаров", "personal": "персональная",
-}
 CATEGORIES = {
     "snacks": "снеки", "soda": "газировка", "sweets": "сладости",
     "drinks": "другие безалкогольные напитки",
 }
-CHAINS = {"5ka": "Пятёрочка", "magnit": "Магнит"}
 DEFAULT = {"threshold": 40, "kinds": ["regular"], "categories": list(CATEGORIES)}
 FILTERS = {
     "categories": ("Категории товаров", CATEGORIES),
     "kinds": ("Типы акций", KINDS),
 }
-STORE_CODE = re.compile(r"[A-Za-z0-9-]{1,50}", re.ASCII)
+
+
+def mini_app_url():
+    return os.environ.get("MINI_APP_URL", "").rstrip("/")
 
 
 class TelegramError(Exception):
@@ -56,7 +57,7 @@ def telegram(method, **params):
 
 
 def open_db(path):
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=10, isolation_level=None)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS settings (
             chat INTEGER PRIMARY KEY, preferences TEXT NOT NULL
@@ -71,6 +72,13 @@ def open_db(path):
         CREATE TABLE IF NOT EXISTS sent (
             chat INTEGER, chain TEXT, store TEXT, offer TEXT, kind TEXT,
             PRIMARY KEY (chat, chain, store, offer, kind)
+        );
+        CREATE TABLE IF NOT EXISTS search_area (
+            chat INTEGER PRIMARY KEY, area TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS notification_maps (
+            chat INTEGER NOT NULL, token TEXT NOT NULL, details TEXT NOT NULL,
+            PRIMARY KEY (chat, token)
         );
     """)
     return db
@@ -97,12 +105,11 @@ def choices(labels):
     return ", ".join(f"{key} — {label}" for key, label in labels.items())
 
 
-def store_code(value):
-    return STORE_CODE.fullmatch(value) and any(char.isalnum() for char in value)
-
-
 def save_preferences(db, chat, prefs):
-    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (chat, json.dumps(prefs)))
+    db.execute("""
+        INSERT INTO settings VALUES (?,?)
+        ON CONFLICT(chat) DO UPDATE SET preferences=json_patch(settings.preferences, ?)
+    """, (chat, json.dumps(DEFAULT | prefs), json.dumps(prefs)))
 
 
 def add_store(db, chat, chain, store):
@@ -151,12 +158,12 @@ def handle(db, chat, message):
     if command == "/discount":
         if len(args) != 1 or args[0] not in {str(n) for n in range(1, 101)}:
             return "Введи целый процент от 1 до 100. Пример: /discount 40"
-        prefs["threshold"] = int(args[0])
+        prefs = {"threshold": int(args[0])}
     elif command in ("/types", "/categories"):
         key, labels = ("kinds", KINDS) if command == "/types" else ("categories", CATEGORIES)
         if not args or any(value not in labels for value in args):
             return f"Доступные значения: {choices(labels)}."
-        prefs[key] = list(dict.fromkeys(args))
+        prefs = {key: list(dict.fromkeys(args))}
     else:
         return "Используй /help, чтобы посмотреть команды." if command.startswith("/") else None
     save_preferences(db, chat, prefs)
@@ -171,12 +178,17 @@ def keyboard(*rows):
     return {"inline_keyboard": list(rows)}
 
 
+def app_button(label, path=""):
+    return {"text": label, "web_app": {"url": f"{mini_app_url()}/{path}"}}
+
+
 def menu(db, chat):
     prefs = preferences(db, chat)
     return (
         "Настройки скидок\nПроверяю магазины каждые два часа. "
         "Если у акции указана дата окончания, напомню в последние сутки.",
         keyboard(
+            *([[app_button("Открыть приложение")]] if mini_app_url() else []),
             [button("Мои магазины", "stores")],
             [button(f"Порог скидки · {prefs['threshold']}%", "discount")],
             [button("Категории товаров", "categories"), button("Типы акций", "kinds")],
@@ -287,16 +299,14 @@ def callback_menu(db, chat, action):
     if name == "remove" and len(args) == 2 and args[0] in CHAINS and store_code(args[1]):
         return stores_menu(db, chat, notice=remove_store(db, chat, *args))
     if name == "threshold" and len(args) == 1 and re.fullmatch(r"(?:[1-9][0-9]?|100)", args[0]):
-        prefs["threshold"] = int(args[0])
-        save_preferences(db, chat, prefs)
+        save_preferences(db, chat, {"threshold": int(args[0])})
         return discount_menu(db, chat)
     if name == "filter" and len(args) == 3:
         field, value, enabled = args
         if field in FILTERS and value in FILTERS[field][1] and enabled in ("0", "1"):
             selected = set(prefs[field])
             (selected.add if enabled == "1" else selected.discard)(value)
-            prefs[field] = [item for item in FILTERS[field][1] if item in selected]
-            save_preferences(db, chat, prefs)
+            save_preferences(db, chat, {field: [item for item in FILTERS[field][1] if item in selected]})
             return filter_menu(db, chat, field)
     return menu(db, chat)
 
@@ -374,14 +384,17 @@ def process_update(db, update, allowed):
         telegram("sendMessage", chat_id=chat_id, text=text, reply_markup=markup)
 
 
-def notify(chat, chain, address, offer, event):
+def notify(chat, chain, address, offer, event, map_token=None):
     heading = "Скоро закончится" if event == "reminder" else "Новая скидка"
     label = KINDS[offer.kind]
     price = f"{offer.old:.2f} ₽ → {offer.new:.2f} ₽ · скидка {offer.discount:.1f}%"
     end_label = offer.end_label or (offer.end.strftime("%d.%m.%Y") if offer.end else "")
     expiry = f"\nДо {end_label}" if end_label else ""
     caption = f"{heading}\n{offer.title}\n{price}\n{CHAINS[chain]} · {address}\n{label}{expiry}"
-    markup = keyboard([button("Настройки", "open")])
+    buttons = [button("Настройки", "open")]
+    if map_token:
+        buttons.insert(0, app_button("На карте", f"?notice={map_token}"))
+    markup = keyboard(buttons)
     if offer.image and urlsplit(offer.image).scheme == "https":
         try:
             telegram("sendPhoto", chat_id=chat, photo=offer.image, caption=caption, reply_markup=markup)
@@ -390,6 +403,19 @@ def notify(chat, chain, address, offer, event):
             if exc.code != 400:
                 raise
     telegram("sendMessage", chat_id=chat, text=caption, reply_markup=markup)
+
+
+def save_notification_map(db, chat, catalog, offer):
+    if not mini_app_url():
+        return None
+    store = catalog.store
+    identity = json.dumps([store.chain, store.code, offer.id], ensure_ascii=False)
+    token = hashlib.sha256(identity.encode()).hexdigest()[:32]
+    db.execute("INSERT OR REPLACE INTO notification_maps VALUES (?,?,?)", (
+        chat, token, json.dumps({"store": store.public(), "offer": offer.public(),
+                                 "updated_at": catalog.updated_at.isoformat()}),
+    ))
+    return token
 
 
 def scan(db):
@@ -404,13 +430,14 @@ def scan(db):
             continue
         now = datetime.now(timezone.utc)
         for offer in catalog.offers:
-            if (offer.start and offer.start > now) or (offer.end and offer.end <= now):
+            discount = offer.discount
+            if discount is None or not offer.active(now) or offer.stock is False or offer.kind == "personal":
                 continue
             for chat, prefs in chats:
                 if (
                     offer.category not in prefs["categories"]
                     or offer.kind not in prefs["kinds"]
-                    or (offer.old - offer.new) * 100 < offer.old * Decimal(prefs["threshold"])
+                    or discount < prefs["threshold"]
                 ):
                     continue
                 key = (chat, chain, store, offer.id)
@@ -426,40 +453,41 @@ def scan(db):
                     event = "reminder"
                 if not event:
                     continue
+                # Claim before sending. Telegram gives sendMessage no idempotency key.
+                # Keep the claim if delivery is ambiguous to avoid duplicate notices.
+                claim = db.execute("INSERT OR IGNORE INTO sent VALUES (?,?,?,?,?)", (*key, event))
+                if not claim.rowcount:
+                    continue
                 try:
-                    notify(chat, chain, catalog.address, offer, event)
+                    notify(chat, chain, catalog.address, offer, event, save_notification_map(db, chat, catalog, offer))
                 except TelegramError as exc:
                     logging.warning("Доставка уведомления: Telegram %s", exc.code)
-                    continue
-                with db:
-                    db.execute("INSERT INTO sent VALUES (?,?,?,?,?)", (*key, event))
+                    if type(exc.code) is int and 400 <= exc.code < 500:
+                        db.execute("DELETE FROM sent WHERE chat=? AND chain=? AND store=? AND offer=? AND kind=?",
+                                   (*key, event))
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    token = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("BOT_TOKEN")
-    if not token:
-        raise SystemExit("Задай TELEGRAM_TOKEN или BOT_TOKEN в переменных окружения.")
-    os.environ["TELEGRAM_TOKEN"] = token
-    data_dir = Path(os.environ.get("DATA_DIR") or ".")
-    database_path = Path(os.environ.get("DATABASE_PATH") or data_dir / "deals.sqlite3")
-    database_path.parent.mkdir(parents=True, exist_ok=True)
-    allowed = {int(value) for value in os.environ.get("TELEGRAM_ALLOWED_IDS", "").split()}
-    with open_db(database_path) as db:
-        logging.info("База SQLite открыта. Запускаю опрос Telegram.")
-        polling_ready = False
-        next_scan = 0
+def scan_periodically(path, stop):
+    with closing(open_db(path)) as db:
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                scan(db)
+            except Exception:
+                logging.exception("Проверка каталогов прервана.")
+            stop.wait(max(0, started + INTERVAL - time.monotonic()))
+
+
+def poll(path, allowed, ready):
+    with closing(open_db(path)) as db:
         offset = 0
         while True:
-            if time.monotonic() >= next_scan:
-                next_scan = time.monotonic() + INTERVAL
-                scan(db)
-            timeout = max(0, min(25, int(next_scan - time.monotonic())))
             try:
-                updates = telegram("getUpdates", offset=offset, timeout=timeout, allowed_updates=["message", "callback_query"])
-                if not polling_ready:
+                updates = telegram("getUpdates", offset=offset, timeout=25,
+                                   allowed_updates=["message", "callback_query"])
+                if not ready.is_set():
                     logging.info("Telegram подтвердил подключение.")
-                    polling_ready = True
+                    ready.set()
                 for update in updates:
                     offset = update["update_id"] + 1
                     try:
@@ -467,8 +495,47 @@ def main():
                     except TelegramError as exc:
                         logging.warning("Обновление Telegram: %s", exc.code)
             except TelegramError as exc:
+                ready.clear()
                 logging.warning("Telegram: %s", exc.code)
                 time.sleep(5)
+
+
+def main():
+    from .web import serve
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    token = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("BOT_TOKEN")
+    if not token:
+        raise SystemExit("Задай TELEGRAM_TOKEN или BOT_TOKEN в переменных окружения.")
+    os.environ["TELEGRAM_TOKEN"] = token
+    if mini_app_url():
+        url = urlsplit(mini_app_url())
+        if url.scheme != "https" or not url.hostname or url.username or url.path or url.query or url.fragment:
+            raise SystemExit("MINI_APP_URL должен указывать на корень публичного HTTPS-домена.")
+    data_dir = Path(os.environ.get("DATA_DIR") or ".")
+    database_path = Path(os.environ.get("DATABASE_PATH") or data_dir / "deals.sqlite3")
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    allowed = {int(value) for value in os.environ.get("TELEGRAM_ALLOWED_IDS", "").split()}
+    with closing(open_db(database_path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("ROLLBACK")
+    ready, stop = Event(), Event()
+    def terminate(_signal, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, terminate)
+    with serve(int(os.environ.get("PORT") or 8080), database_path, token, allowed, ready) as server:
+        Thread(target=server.serve_forever, name="web", daemon=True).start()
+        Thread(target=scan_periodically, args=(database_path, stop), name="scan", daemon=True).start()
+        logging.info("База SQLite открыта. HTTP слушает порт %s. Запускаю опрос Telegram.", server.server_port)
+        try:
+            poll(database_path, allowed, ready)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            server.shutdown()
 
 
 if __name__ == "__main__":
